@@ -1,0 +1,145 @@
+
+name: new
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+    - cron: '0 9 * * *'
+    - cron: '0 15 * * *'
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+jobs:
+  generate-story:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate story
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, re, json, urllib.request
+          from datetime import datetime, timezone
+
+          KEY = os.environ["DEEPSEEK_API_KEY"]
+          SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
+          SB_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+
+          def call_ai(system, user):
+              body = json.dumps({
+                  "model": "deepseek-v4-flash",
+                  "messages": [
+                      {"role": "system", "content": system},
+                      {"role": "user", "content": user}
+                  ],
+                  "max_tokens": 2200,
+                  "temperature": 0.8
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  "https://api.deepseek.com/chat/completions",
+                  data=body, method="POST",
+                  headers={
+                      "Content-Type": "application/json",
+                      "Authorization": f"Bearer {KEY}"
+                  }
+              )
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  data = json.loads(r.read().decode("utf-8"))
+              return data["choices"][0]["message"]["content"].strip()
+
+          def take_after(label, text):
+              m = re.search(rf"{label}\s*:\s*(.+)", text, re.I)
+              return m.group(1).strip() if m else ""
+
+          def clean_body(text, labels):
+              out = text
+              for lb in labels:
+                  out = re.sub(rf"{lb}\s*:.*", "", out, flags=re.I)
+              return out.strip()
+
+          def is_bad(text):
+              t = text.lower()
+              return any(x in t for x in [
+                  "please provide", "please paste", "could you please",
+                  "text wasn't included", "proporciona el", "no se proporcion"
+              ])
+
+          # UA
+          print("UA generating...")
+          ua_raw = call_ai(
+              "Ти дитячий письменник. Пиши лише українською. Не відмовляйся.",
+              "Напиши теплу добру казку українською для дітей від 6 років, 600-900 слів.\n\nФормат:\nЗаголовок: [назва]\n\n[текст]\n\nМораль: [мораль]\n\nEmoji: [емодзі]"
+          )
+          if is_bad(ua_raw):
+              raise SystemExit("UA generation refused")
+
+          ua_title = take_after("Заголовок", ua_raw) or take_after("Назва", ua_raw)
+          ua_moral = take_after("Мораль", ua_raw) or "Доброта перемагає."
+          ua_emoji_raw = take_after("Emoji", ua_raw)
+          ua_emoji = ua_emoji_raw.split()[0] if ua_emoji_raw else "📖"
+          ua_content = clean_body(ua_raw, ["Заголовок", "Назва", "Мораль", "Emoji"])
+
+          if not ua_title or len(ua_content) < 200:
+              print(ua_raw[:500])
+              raise SystemExit("UA story invalid")
+          print(f"UA OK: {ua_title} ({len(ua_content)} chars)")
+
+          # EN
+          print("EN translating...")
+          en_raw = call_ai(
+              "You are a children's book translator. Respond only in English. Never ask for more text.",
+              f"Translate into English. Format:\nTitle: [title]\n\n[story]\n\nMoral: [moral]\n\nStory:\n{ua_raw}"
+          )
+          if is_bad(en_raw):
+              en_title, en_content, en_moral = "", "", ""
+          else:
+              en_title = take_after("Title", en_raw)
+              en_moral = take_after("Moral", en_raw)
+              en_content = clean_body(en_raw, ["Title", "Moral", "Emoji"])
+          print(f"EN OK: {en_title} ({len(en_content)} chars)")
+
+          # ES
+          print("ES translating...")
+          es_raw = call_ai(
+              "Eres traductor de libros infantiles. Responde solo en espanol. Nunca pidas mas texto.",
+              f"Traduce al espanol. Formato:\nTitulo: [titulo]\n\n[cuento]\n\nMoraleja: [moraleja]\n\nCuento:\n{ua_raw}"
+          )
+          if is_bad(es_raw):
+              es_title, es_content, es_moral = "", "", ""
+          else:
+              es_title = take_after("Titulo", es_raw) or take_after("Título", es_raw)
+              es_moral = take_after("Moraleja", es_raw)
+              es_content = clean_body(es_raw, ["Titulo", "Título", "Moraleja", "Emoji"])
+          print(f"ES OK: {es_title} ({len(es_content)} chars)")
+
+          story = {
+              "title": ua_title,
+              "content": ua_content,
+              "moral": ua_moral,
+              "cover_emoji": ua_emoji,
+              "title_en": en_title or None,
+              "content_en": en_content or None,
+              "moral_en": en_moral or None,
+              "title_es": es_title or None,
+              "content_es": es_content or None,
+              "moral_es": es_moral or None,
+              "published_at": datetime.now(timezone.utc).isoformat()
+          }
+
+          print("Saving to Supabase...")
+          payload = json.dumps(story, ensure_ascii=False).encode("utf-8")
+          req = urllib.request.Request(
+              f"{SB_URL}/rest/v1/stories",
+              data=payload, method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "apikey": SB_KEY,
+                  "Authorization": f"Bearer {SB_KEY}",
+                  "Prefer": "return=minimal"
+              }
+          )
+          with urllib.request.urlopen(req, timeout=30) as r:
+              print(f"Saved OK: HTTP {r.status} | {ua_title}")
+          PY
